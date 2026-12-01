@@ -1,7 +1,7 @@
 """
 号码池清洗脚本 —— 数字外呼公司专用
-功能：去重、格式标准化、黑名单匹配、历史意向预分类
-用法：python clean_numbers.py 输入.xlsx [-b 黑名单.xlsx] [-h 历史通话.xlsx] [-o 输出.xlsx]
+功能：去重、格式标准化、黑名单匹配、历史意向预分类、通话有效性预判
+用法：python clean_numbers.py 输入.xlsx [-b 黑名单.xlsx] [-H 历史通话.xlsx] [-o 输出.xlsx]
 """
 
 import argparse
@@ -91,10 +91,74 @@ def load_blacklist(path):
     return set(phones)
 
 
-# ── 历史意向预分类 ──
+# ── 通话结果列智能识别 + 有效性预判 ──
+
+STATUS_COL_HINTS = [
+    "通话结果", "呼叫结果", "呼叫状态", "通话状态", "接通状态", "呼叫结果",
+    "disposition", "Disposition", "status", "Status", "result", "Result",
+    "call_status", "call_result", "outcome",
+]
+
+# 关键词 → 预判标签（精确匹配，区分"死亡"和"暂时未接"）
+INVALID_PATTERNS = {
+    # 确定无效（基本可以放心过滤）
+    "无效": [
+        "空号", "空号码", "号码不存在", "停机", "已停机", "销号", "已销号", "拆机", "已拆机",
+        "out of service", "invalid number", "not exist", "disconnected", "deactivated",
+    ],
+    # 不确定无效（多次未接可能只是对方忙）
+    "注意": [
+        "关机", "已关机", "不在服务区", "无法接通", "联系不上",
+        "拒接", "用户正忙", "忙音", "占线",
+        "未接", "无人接听", "no answer", "busy", "rejected", "unreachable",
+        "power off", "not reachable",
+    ],
+}
+
+
+def find_status_column(df):
+    """从历史通话表里找"呼叫结果/通话状态"那一列"""
+    for col in df.columns:
+        cl = str(col).lower()
+        for hint in STATUS_COL_HINTS:
+            if hint.lower() == cl or hint.lower() in cl:
+                return col
+    return None
+
+
+def predict_validity(status_text):
+    """
+    根据单条通话结果文本判断有效性预判。
+    返回："" / "⚠️历史无效" / "⚠️历史多次未接" / "⚠️历史拒接"
+    """
+    if not status_text or pd.isna(status_text):
+        return ""
+    s = str(status_text).strip().lower()
+
+    # 1. 确定无效
+    for kw in INVALID_PATTERNS["无效"]:
+        if kw.lower() in s:
+            return "⚠️历史无效"
+
+    # 2. 不确定（未接/拒接/关机）——标记给人工看，不自动过滤
+    for kw in ["未接", "无人接听", "no answer"]:
+        if kw.lower() in s:
+            return "⚠️历史未接"
+    for kw in ["拒接", "rejected"]:
+        if kw.lower() in s:
+            return "⚠️历史拒接"
+    for kw in ["关机", "不在服务区", "无法接通", "power off", "not reachable", "unreachable"]:
+        if kw.lower() in s:
+            return "⚠️历史无法接通"
+
+    return ""
+
 
 def load_history(path):
-    """加载历史通话 Excel，返回 {号码: 意向标签} 字典"""
+    """
+    加载历史通话 Excel，返回 (意向标签字典, 有效性预判字典)。
+    同时识别"意向列"和"通话结果列"。
+    """
     df = pd.read_excel(path)
     phone_col = find_number_column(df)
     if not phone_col:
@@ -105,23 +169,48 @@ def load_history(path):
     for col in df.columns:
         cl = str(col).lower()
         if any(h in cl for h in ["意向", "标签", "等级", "分类", "结果", "label", "tag", "intent", "level"]):
+            # 别把通话结果列当成意向列
+            if find_status_column(df) and col == find_status_column(df):
+                continue
             label_col = col
             break
 
-    if not label_col:
-        print(f"  ⚠️ 历史文件里没找到意向标签列，只做号码匹配")
-        phones = df[phone_col].apply(normalize_phone).dropna().unique().tolist()
-        return {p: "曾出现" for p in phones}
+    # 找通话结果列
+    status_col = find_status_column(df)
 
-    result = {}
-    for _, row in df.iterrows():
-        phone = normalize_phone(row[phone_col])
-        if phone:
-            label = str(row[label_col]).strip() if pd.notna(row[label_col]) else "未知"
-            result[phone] = label
+    intent_map = {}    # {phone: 意向标签}
+    validity_map = {}  # {phone: 有效性预判}
 
-    print(f"  📋 历史加载：{len(result)} 条（含意向标签）")
-    return result
+    if label_col:
+        for _, row in df.iterrows():
+            phone = normalize_phone(row[phone_col])
+            if phone and phone not in intent_map:
+                label = str(row[label_col]).strip() if pd.notna(row[label_col]) else ""
+                if label:
+                    intent_map[phone] = label
+    else:
+        # 没意向列，只做号码匹配
+        all_phones = df[phone_col].apply(normalize_phone).dropna().unique().tolist()
+        intent_map = {p: "曾出现" for p in all_phones}
+
+    if status_col:
+        # 同一号码如果多次外呼，取"最差"状态
+        for _, row in df.iterrows():
+            phone = normalize_phone(row[phone_col])
+            if not phone:
+                continue
+            status = predict_validity(row[status_col])
+            if not status:
+                continue
+            # 优先级：历史无效 > 拒接 > 未接 > 无法接通
+            priority = {"⚠️历史无效": 4, "⚠️历史拒接": 3, "⚠️历史未接": 2, "⚠️历史无法接通": 1}
+            old = validity_map.get(phone, "")
+            if not old or priority.get(status, 0) > priority.get(old, 0):
+                validity_map[phone] = status
+        print(f"  📋 通话结果列：「{status_col}」")
+
+    print(f"  📋 历史加载：{len(intent_map)} 条意向 / {len(validity_map)} 条有效性预判")
+    return intent_map, validity_map
 
 
 # ── 主流程 ──
@@ -173,18 +262,31 @@ def main():
     else:
         df_dedup["_黑名单"] = ""
 
-    # 6. 历史意向预分类
-    history = {}
+    # 6. 历史意向预分类 + 有效性预判
+    intent_map = {}
+    validity_map = {}
     if args.history:
         print(f"\n📊 加载历史：{args.history}")
-        history = load_history(args.history)
+        intent_map, validity_map = load_history(args.history)
         df_dedup["_历史意向"] = df_dedup["_clean_phone"].apply(
-            lambda p: history.get(p, "") if p else ""
+            lambda p: intent_map.get(p, "") if p else ""
         )
-        hit = df_dedup["_历史意向"].astype(bool).sum()
-        print(f"  匹配到历史记录：{hit} 条")
+        df_dedup["_有效性预判"] = df_dedup["_clean_phone"].apply(
+            lambda p: validity_map.get(p, "") if p else ""
+        )
+        intent_hit = df_dedup["_历史意向"].astype(bool).sum()
+        validity_hit = df_dedup["_有效性预判"].astype(bool).sum()
+        print(f"  匹配到历史记录：{intent_hit} 条")
+        print(f"  有效性预判命中：{validity_hit} 条")
+
+        # 如果有"历史无效"的，也过滤掉（和黑名单同等对待）
+        invalid_hit = df_dedup["_有效性预判"].str.contains("历史无效", na=False).sum()
+        if invalid_hit:
+            print(f"  🚫 历史无效号（自动过滤）：{invalid_hit} 条")
+            df_dedup.loc[df_dedup["_有效性预判"].str.contains("历史无效", na=False), "_黑名单"] = "🚫历史无效"
     else:
         df_dedup["_历史意向"] = ""
+        df_dedup["_有效性预判"] = ""
 
     # 7. 最终有效池
     # 排除黑名单 + 号码有效的
@@ -202,40 +304,56 @@ def main():
     # 调整列顺序：号码列移到最前，清洗标记放最后
     cols = [phone_col] + [c for c in df_final.columns if c != phone_col]
     # 把内部标记列移到末尾
-    marker_cols = ["_clean_phone", "_黑名单", "_历史意向"]
+    marker_cols = ["_clean_phone", "_黑名单", "_历史意向", "_有效性预判"]
     cols = [c for c in cols if c not in marker_cols] + [c for c in marker_cols if c in cols]
     df_final = df_final[cols]
 
     df_final.to_excel(out_path, index=False)
 
     # 9. 统计汇总
+    blacklist_hit = (df_dedup["_黑名单"] != "").sum()
+    intent_hit_total = df_dedup["_历史意向"].astype(bool).sum()
+    validity_hit_total = df_dedup["_有效性预判"].astype(bool).sum()
+
     print(f"\n✅ 清洗完成")
     print(f"  最终有效号码：{len(df_final)} 条")
-    print(f"  无效号码：{invalid_count} 条")
+    print(f"  无效号码（格式）：{invalid_count} 条")
     print(f"  重复删除：{dup_count} 条")
-    if blacklist:
-        print(f"  黑名单过滤：{hit if 'hit' in dir() else 0} 条")
-    if history:
-        print(f"  历史匹配：{sum(1 for v in df_final['_历史意向'] if v)} 条")
+    if blacklist or (history if 'history' in locals() else False):
+        print(f"  黑名单+历史无效过滤：{blacklist_hit} 条")
+    if intent_map:
+        print(f"  历史意向匹配：{intent_hit_total} 条")
+    if validity_map:
+        print(f"  有效性预判命中：{validity_hit_total} 条")
+        # 显示各预判类型分布
+        for label, cnt in df_final["_有效性预判"].value_counts().items():
+            if label:
+                print(f"    {label}: {cnt}")
+
     print(f"\n📄 输出文件：{out_path}")
 
-    # 打印输出目录里的完整统计（包括被过滤的，方便用户核对）
-    if history or blacklist:
+    # 统计报告 txt
+    if intent_map or blacklist or validity_map:
         summary_path = out_path.replace(".xlsx", "_统计.txt")
         with open(summary_path, "w", encoding="utf-8") as f:
             f.write(f"号码池清洗报告 — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"{'='*50}\n")
             f.write(f"原始行数：{len(df)}\n")
             f.write(f"格式化有效：{df['_clean_phone'].notna().sum()}\n")
-            f.write(f"无效号码：{invalid_count}\n")
+            f.write(f"无效号码（格式）：{invalid_count}\n")
             f.write(f"重复删除：{dup_count}\n")
-            f.write(f"黑名单过滤：{(df_dedup['_黑名单'] != '').sum()}\n")
+            f.write(f"黑名单+历史无效过滤：{blacklist_hit}\n")
             f.write(f"最终有效：{len(df_final)}\n")
-            if history:
+            if intent_map:
                 f.write(f"\n历史意向分布：\n")
                 for label, cnt in df_final["_历史意向"].value_counts().items():
                     if label:
                         f.write(f"  {label}: {cnt}\n")
+            if validity_map:
+                f.write(f"\n有效性预判分布：\n")
+                for label, cnt in df_final["_有效性预判"].value_counts().items():
+                    if label:
+                        f.write(f"  {label}: {cnt} ({cnt/len(df_final)*100:.1f}%)\n")
         print(f"📄 统计报告：{summary_path}")
 
 
